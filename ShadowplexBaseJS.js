@@ -78,4 +78,3 @@ $.getScript("https://batgreenshadow67.github.io/shadowplex-cytube-css/cytubemini
 $.getScript("https://batgreenshadow67.github.io/shadowplex-cytube-css/additionaltexteffects.js");
 $.getScript("https://batgreenshadow67.github.io/shadowplex-cytube-css/chatplusnndtogglebuttons.js");
 $.getScript("https://batgreenshadow67.github.io/shadowplex-cytube-css/motdtabs.js");
-$.getScript("https://jesus028-hash.github.io/cytube-themes/EasyImport.js");
