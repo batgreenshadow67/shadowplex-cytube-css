@@ -28,6 +28,7 @@
   ];
 
   const CHANNEL_TIMEOUT_MS = 5000;
+  const MAX_CONCURRENT = 4;
   const serverCache = {};
 
   function getCurrentChannelName() {
@@ -146,12 +147,10 @@
     return server.url;
   }
 
-  // Reuses ONE socket connection per CyTube backend server to fetch multiple channels quickly
-  function fetchGroupOnServer(serverUrl, group, onChannelDone) {
+  function fetchChannelFresh(serverUrl, ch) {
     return new Promise((resolve) => {
       if (typeof io === "undefined") {
-        group.forEach((ch) => onChannelDone(ch, null));
-        resolve();
+        resolve(null);
         return;
       }
 
@@ -161,58 +160,60 @@
         transports: ["websocket", "polling"]
       });
 
-      let index = 0;
-      let waitingForMedia = false;
-      let timer = null;
+      let done = false;
+      let playlist = [];
+      let currentUid = null;
 
-      function next() {
+      const finish = (media) => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
-        if (index >= group.length) {
-          try { tempSocket.disconnect(); } catch (e) {}
-          resolve();
-          return;
-        }
-
-        const ch = group[index++];
-        waitingForMedia = true;
-
-        timer = setTimeout(() => {
-          if (waitingForMedia) {
-            waitingForMedia = false;
-            onChannelDone(ch, null);
-            next();
-          }
-        }, CHANNEL_TIMEOUT_MS);
-
-        tempSocket.emit("joinChannel", { name: ch.name });
-      }
-
-      tempSocket.on("connect", () => next());
-
-      tempSocket.on("changeMedia", (media) => {
-        if (!waitingForMedia) return;
-        waitingForMedia = false;
-        const ch = group[index - 1];
-        onChannelDone(ch, media);
-        next();
-      });
-
-      tempSocket.on("errorMsg", () => {
-        if (!waitingForMedia) return;
-        waitingForMedia = false;
-        const ch = group[index - 1];
-        onChannelDone(ch, null);
-        next();
-      });
-
-      tempSocket.on("connect_error", () => {
-        clearTimeout(timer);
-        for (let i = index; i < group.length; i++) {
-          onChannelDone(group[i], null);
-        }
         try { tempSocket.disconnect(); } catch (e) {}
-        resolve();
+        resolve(media);
+      };
+
+      const checkPlaylistFallback = () => {
+        if (!playlist.length || currentUid === null) return;
+        const active = playlist.find((item) => item.uid === currentUid);
+        if (active && active.media) {
+          finish(active.media);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        if (playlist.length > 0 && playlist[0].media) {
+          finish(playlist[0].media);
+        } else {
+          finish(null);
+        }
+      }, CHANNEL_TIMEOUT_MS);
+
+      tempSocket.on("connect", () => {
+        tempSocket.emit("joinChannel", { name: ch.name });
       });
+
+      // Primary: direct changeMedia event
+      tempSocket.on("changeMedia", (media) => {
+        if (media && (media.id || media.title)) {
+          finish(media);
+        }
+      });
+
+      // Fallback: playlist + setCurrent
+      tempSocket.on("playlist", (pl) => {
+        if (Array.isArray(pl)) {
+          playlist = pl;
+          checkPlaylistFallback();
+        }
+      });
+
+      tempSocket.on("setCurrent", (uid) => {
+        currentUid = uid;
+        checkPlaylistFallback();
+      });
+
+      tempSocket.on("errorMsg", () => finish(null));
+      tempSocket.on("connect_error", () => finish(null));
     });
   }
 
@@ -240,33 +241,36 @@
     const others = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentChName);
     if (status) status.textContent = `Loading ${completed} / ${total}...`;
 
-    // 2. Fetch all socketconfigs in parallel and group channels by server URL
-    const byServer = {};
-    await Promise.all(
+    // 2. Fetch all socketconfigs in parallel
+    const configs = await Promise.all(
       others.map(async (ch) => {
         try {
           const url = await getServerUrl(ch.name);
-          if (!url) throw new Error("No URL");
-          if (!byServer[url]) byServer[url] = [];
-          byServer[url].push(ch);
+          return { ch, url };
         } catch (e) {
-          renderCard(ch, null);
-          completed++;
-          if (status) status.textContent = `Loading ${completed} / ${total}...`;
+          return { ch, url: null };
         }
       })
     );
 
-    // 3. Process each server group in parallel using 1 reused socket per server
-    await Promise.all(
-      Object.entries(byServer).map(([serverUrl, group]) =>
-        fetchGroupOnServer(serverUrl, group, (ch, media) => {
-          renderCard(ch, media);
-          completed++;
-          if (status) status.textContent = `Loading ${completed} / ${total}...`;
-        })
-      )
-    );
+    // 3. Process 4 channels at a time with fresh sockets
+    let i = 0;
+
+    async function worker() {
+      while (i < configs.length) {
+        const { ch, url } = configs[i++];
+        const media = url ? await fetchChannelFresh(url, ch) : null;
+        renderCard(ch, media);
+        completed++;
+        if (status) status.textContent = `Loading ${completed} / ${total}...`;
+      }
+    }
+
+    const workers = [];
+    for (let w = 0; w < MAX_CONCURRENT; w++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
 
     if (status) status.textContent = `Showing ${total} channels`;
     isRunning = false;
