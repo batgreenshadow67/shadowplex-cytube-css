@@ -27,8 +27,9 @@
     { name: "bearplex", label: "Bearplex", emoji: "👽" }
   ];
 
-  const CHANNEL_TIMEOUT_MS = 5000;
-  const MAX_CONCURRENT = 4;
+  const CHANNEL_TIMEOUT_MS = 7000;
+  const MAX_CONCURRENT = 2;
+  const DELAY_BETWEEN_MS = 250;
   const serverCache = {};
 
   function getCurrentChannelName() {
@@ -65,17 +66,19 @@
   }
 
   function getThumbnailInfo(media) {
-    if (!media || !media.id) return { url: null, badge: "OFFLINE" };
+    if (!media || (!media.id && !media.title)) {
+      return { url: null, badge: "OFFLINE" };
+    }
 
-    const id = String(media.id).trim();
+    const id = String(media.id || "").trim();
     const type = String(media.type || "").toLowerCase();
 
-    // YouTube (handles type "yt", full URLs, Shorts, youtu.be)
+    // YouTube (type "yt", full URLs, Shorts, youtu.be)
     if (type === "yt" || id.includes("youtube.com") || id.includes("youtu.be")) {
       const ytMatch = id.match(/(?:v=|youtu\.be\/|\/embed\/|\/shorts\/)([a-zA-Z0-9_-]{11})/);
       const ytId = ytMatch ? ytMatch[1] : id;
       return {
-        url: `https://img.youtube.com/vi/${ytId}/mqdefault.jpg`,
+        url: ytId ? `https://img.youtube.com/vi/${ytId}/mqdefault.jpg` : null,
         badge: "YT"
       };
     }
@@ -93,7 +96,7 @@
     }
 
     if (id.includes("desu.si")) return { url: null, badge: "DESU.SI" };
-    if (id.includes("8chan.tv")) return { url: null, badge: "8CHAN.TV" };
+    if (id.includes("8chan.tv") || id.includes("8chtv")) return { url: null, badge: "8CHAN.TV" };
     if (type === "dm") return { url: `https://www.dailymotion.com/thumbnail/video/${id}`, badge: "DM" };
     if (type === "vi") return { url: `https://vumbnail.com/${id}.jpg`, badge: "VIMEO" };
 
@@ -164,17 +167,18 @@
       let playlist = [];
       let currentUid = null;
 
-      const finish = (media) => {
+      const finish = (media, reason) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (reason) console.warn(`[Multiplex] ${ch.name}:`, reason);
         try { tempSocket.disconnect(); } catch (e) {}
         resolve(media);
       };
 
       const checkPlaylistFallback = () => {
         if (!playlist.length || currentUid === null) return;
-        const active = playlist.find((item) => item.uid === currentUid);
+        const active = playlist.find((item) => String(item.uid) === String(currentUid));
         if (active && active.media) {
           finish(active.media);
         }
@@ -182,9 +186,9 @@
 
       const timer = setTimeout(() => {
         if (playlist.length > 0 && playlist[0].media) {
-          finish(playlist[0].media);
+          finish(playlist[0].media, "timeout fallback to playlist[0]");
         } else {
-          finish(null);
+          finish(null, "timed out with no changeMedia or playlist");
         }
       }, CHANNEL_TIMEOUT_MS);
 
@@ -192,14 +196,12 @@
         tempSocket.emit("joinChannel", { name: ch.name });
       });
 
-      // Primary: direct changeMedia event
       tempSocket.on("changeMedia", (media) => {
         if (media && (media.id || media.title)) {
           finish(media);
         }
       });
 
-      // Fallback: playlist + setCurrent
       tempSocket.on("playlist", (pl) => {
         if (Array.isArray(pl)) {
           playlist = pl;
@@ -212,8 +214,8 @@
         checkPlaylistFallback();
       });
 
-      tempSocket.on("errorMsg", () => finish(null));
-      tempSocket.on("connect_error", () => finish(null));
+      tempSocket.on("errorMsg", (err) => finish(null, `errorMsg: ${JSON.stringify(err)}`));
+      tempSocket.on("connect_error", (err) => finish(null, `connect_error: ${err.message}`));
     });
   }
 
@@ -231,7 +233,6 @@
     const total = CHANNELS.length;
     let completed = 0;
 
-    // 1. Render current channel immediately (no socket needed)
     const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
     if (currentCh) {
       renderCard(currentCh, getCurrentChannelMedia());
@@ -241,19 +242,18 @@
     const others = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentChName);
     if (status) status.textContent = `Loading ${completed} / ${total}...`;
 
-    // 2. Fetch all socketconfigs in parallel
     const configs = await Promise.all(
       others.map(async (ch) => {
         try {
           const url = await getServerUrl(ch.name);
           return { ch, url };
         } catch (e) {
+          console.warn(`[Multiplex] ${ch.name} socketconfig failed:`, e.message);
           return { ch, url: null };
         }
       })
     );
 
-    // 3. Process 4 channels at a time with fresh sockets
     let i = 0;
 
     async function worker() {
@@ -263,6 +263,9 @@
         renderCard(ch, media);
         completed++;
         if (status) status.textContent = `Loading ${completed} / ${total}...`;
+        if (i < configs.length) {
+          await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
+        }
       }
     }
 
