@@ -29,8 +29,29 @@
 
   const CHANNEL_TIMEOUT_MS = 7000;
   const MAX_CONCURRENT = 2;
-  const DELAY_BETWEEN_MS = 250;
-  const serverCache = {};
+  const DELAY_BETWEEN_MS = 350;
+  const CACHE_KEY = "cytube_multiplex_socketconfigs_v1";
+  const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+  function loadServerCache() {
+    try {
+      const raw = localStorage.getItem(CACHE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (Date.now() - (parsed.ts || 0) > CACHE_TTL_MS) return {};
+      return parsed.data || {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveServerCache(data) {
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+    } catch (e) {}
+  }
+
+  const serverCache = loadServerCache();
 
   function getCurrentChannelName() {
     if (typeof CHANNEL !== "undefined" && CHANNEL && CHANNEL.name) {
@@ -73,7 +94,6 @@
     const id = String(media.id || "").trim();
     const type = String(media.type || "").toLowerCase();
 
-    // YouTube (type "yt", full URLs, Shorts, youtu.be)
     if (type === "yt" || id.includes("youtube.com") || id.includes("youtu.be")) {
       const ytMatch = id.match(/(?:v=|youtu\.be\/|\/embed\/|\/shorts\/)([a-zA-Z0-9_-]{11})/);
       const ytId = ytMatch ? ytMatch[1] : id;
@@ -83,7 +103,6 @@
       };
     }
 
-    // Internet Archive
     if (id.includes("archive.org")) {
       const match = id.match(/archive\.org\/(?:download|details|embed)\/([^\/]+)/i);
       if (match && match[1]) {
@@ -138,15 +157,24 @@
     }
   }
 
-  async function getServerUrl(channelName) {
+  async function getServerUrl(channelName, retryCount = 0) {
     if (serverCache[channelName]) return serverCache[channelName];
+
     const res = await fetch(`/socketconfig/${encodeURIComponent(channelName)}.json`);
+    if ((res.status === 429 || res.status === 503) && retryCount < 2) {
+      const waitMs = 1500 * (retryCount + 1);
+      await new Promise((r) => setTimeout(r, waitMs));
+      return getServerUrl(channelName, retryCount + 1);
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
     const config = await res.json();
     const servers = config && config.servers ? config.servers : [];
     const server = servers.find((s) => s.secure) || servers[0];
     if (!server || !server.url) return null;
+
     serverCache[channelName] = server.url;
+    saveServerCache(serverCache);
     return server.url;
   }
 
@@ -233,6 +261,7 @@
     const total = CHANNELS.length;
     let completed = 0;
 
+    // 1. Render current channel immediately (no socket or fetch needed)
     const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
     if (currentCh) {
       renderCard(currentCh, getCurrentChannelMedia());
@@ -242,28 +271,25 @@
     const others = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentChName);
     if (status) status.textContent = `Loading ${completed} / ${total}...`;
 
-    const configs = await Promise.all(
-      others.map(async (ch) => {
-        try {
-          const url = await getServerUrl(ch.name);
-          return { ch, url };
-        } catch (e) {
-          console.warn(`[Multiplex] ${ch.name} socketconfig failed:`, e.message);
-          return { ch, url: null };
-        }
-      })
-    );
-
+    // 2. Fetch socketconfig AND connect sequentially per worker (no more 429 burst!)
     let i = 0;
 
     async function worker() {
-      while (i < configs.length) {
-        const { ch, url } = configs[i++];
-        const media = url ? await fetchChannelFresh(url, ch) : null;
+      while (i < others.length) {
+        const ch = others[i++];
+        let media = null;
+        try {
+          const url = await getServerUrl(ch.name);
+          if (url) {
+            media = await fetchChannelFresh(url, ch);
+          }
+        } catch (e) {
+          console.warn(`[Multiplex] ${ch.name} socketconfig failed:`, e.message);
+        }
         renderCard(ch, media);
         completed++;
         if (status) status.textContent = `Loading ${completed} / ${total}...`;
-        if (i < configs.length) {
+        if (i < others.length) {
           await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
         }
       }
