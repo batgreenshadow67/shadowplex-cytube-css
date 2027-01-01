@@ -1,0 +1,198 @@
+(function () {
+  const CHANNELS = [
+    { name: "The-Kinoplex", label: "Robert's Kinoplex", emoji: "🎬" },
+    { name: "Kinoplex-After-Dark", label: "Kinoplex After Dark", emoji: "🚬" },
+    { name: "ParrotTV", label: "ParrotTv", emoji: "🦜" },
+    { name: "The-Rats-Kinoplex", label: "The Rat's Kinoplex", emoji: "🐀" },
+    { name: "DenOfKino", label: "Den Of Kino", emoji: "🐴" },
+    { name: "late-late-night-kino", label: "Late-Late Night Kino", emoji: "💡" },
+    { name: "TheEigakan", label: "The Eigakan", emoji: "👺" },
+    { name: "BestMovieChannel", label: "Elm Street Kino", emoji: "🎬" },
+    { name: "joostream", label: "The Kinoboy Lounge", emoji: "🎬" },
+    { name: "read_turkeyhandle", label: "/gmad/ Chads Theater", emoji: "🐉" },
+    { name: "Taffers-Classic-Movies", label: "Taffer's Classic Movies", emoji: "🕵️" },
+    { name: "Essexplex", label: "The Essexplex", emoji: "🎬" },
+    { name: "starmanVHS", label: "Starman's VHS Cave", emoji: "📼" },
+    { name: "the-greens-shadowplex", label: "The Green's Shadowplex", emoji: "🍏" },
+    { name: "sakuranbo-shougakkou", label: "さくらんぼ小学校", emoji: "🎒" },
+    { name: "Eggplex", label: "The Eggplex", emoji: "🥚" },
+    { name: "DiggersDelving", label: "DiggerDelving", emoji: "🎬" },
+    { name: "foidplex", label: "The Foidplex", emoji: "🎬" },
+    { name: "The-Brickhouse", label: "The Brickhouse", emoji: "🧱" },
+    { name: "Ridgit", label: "The Smileplex", emoji: "😁" },
+    { name: "thornsdrivein", label: "Thorn's Drive-In", emoji: "🚗" },
+    { name: "theplexwithnoname", label: "The Plex With No Name", emoji: "🏜️" },
+    { name: "Holyplex", label: "The Holyplex", emoji: "✝️" },
+    { name: "AusPlex", label: "The Ausplex", emoji: "🇦🇺" },
+    { name: "bearplex", label: "Bearplex", emoji: "👽" }
+  ];
+
+  // How many sockets to open at once (keep low to avoid CyTube rate limits)
+  const MAX_CONCURRENT = 2;
+  const DELAY_BETWEEN_MS = 350;
+
+  function getThumbnailInfo(media) {
+    if (!media || !media.id) return { url: null, badge: "OFFLINE" };
+
+    const id = media.id;
+    const type = media.type;
+
+    // YouTube
+    if (type === "yt") {
+      return {
+        url: `https://img.youtube.com/vi/${id}/mqdefault.jpg`,
+        badge: "YT"
+      };
+    }
+
+    // Internet Archive (extracts identifier from archive.org/download/IDENTIFIER/... or details/)
+    if (id.includes("archive.org")) {
+      const match = id.match(/archive\.org\/(?:download|details|embed)\/([^\/]+)/i);
+      if (match && match[1]) {
+        return {
+          url: `https://archive.org/services/img/${match[1]}`,
+          badge: "ARCHIVE"
+        };
+      }
+      return { url: null, badge: "ARCHIVE" };
+    }
+
+    // desu.si & 8chan.tv (direct streams — browsers block cross-origin frame capture)
+    if (id.includes("desu.si")) {
+      return { url: null, badge: "DESU.SI" };
+    }
+    if (id.includes("8chan.tv")) {
+      return { url: null, badge: "8CHAN.TV" };
+    }
+
+    // Vimeo / Dailymotion just in case
+    if (type === "dm") {
+      return { url: `https://www.dailymotion.com/thumbnail/video/${id}`, badge: "DM" };
+    }
+    if (type === "vi") {
+      return { url: `https://vumbnail.com/${id}.jpg`, badge: "VIMEO" };
+    }
+
+    return { url: null, badge: type ? type.toUpperCase() : "STREAM" };
+  }
+
+  function renderCard(ch, media) {
+    const grid = document.getElementById("multiplex-grid");
+    if (!grid) return;
+
+    const cardId = `mp-card-${ch.name}`;
+    const title = media && media.title ? media.title : "Nothing playing";
+    const safeTitle = title.replace(/"/g, "&quot;");
+    const thumb = getThumbnailInfo(media);
+
+    const visualBlock = thumb.url
+      ? `<img src="${thumb.url}" alt="${ch.label}" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" style="width:100%; height:100%; object-fit:cover; display:block;">
+         <div style="display:none; width:100%; height:100%; align-items:center; justify-content:center; flex-direction:column; color:#aaa; font-size:28px; background:#141619;">${ch.emoji}<span style="font-size:10px; margin-top:4px; letter-spacing:1px;">${thumb.badge}</span></div>`
+      : `<div style="display:flex; width:100%; height:100%; align-items:center; justify-content:center; flex-direction:column; color:#aaa; font-size:28px; background:#141619;">${ch.emoji}<span style="font-size:10px; margin-top:4px; letter-spacing:1px; color:#5cb85c;">${thumb.badge}</span></div>`;
+
+    const html = `
+      <a id="${cardId}" href="/r/${ch.name}" target="_blank" style="text-decoration:none; color:#eee; width:195px; background:#1c1e22; border:1px solid #333; border-radius:6px; overflow:hidden; display:block; font-family:sans-serif;">
+        <div style="position:relative; width:100%; aspect-ratio:16/9; background:#000;">
+          ${visualBlock}
+          <span style="position:absolute; top:5px; left:5px; background:rgba(0,0,0,0.8); color:#fff; font-size:10px; font-weight:bold; padding:2px 5px; border-radius:3px;">${ch.emoji} ${ch.label}</span>
+          <span style="position:absolute; bottom:5px; right:5px; background:rgba(0,0,0,0.8); color:#5cb85c; font-size:9px; font-weight:bold; padding:1px 4px; border-radius:2px;">${thumb.badge}</span>
+        </div>
+        <div style="padding:6px 8px; font-size:11px; line-height:1.3;">
+          <div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${safeTitle}">${title}</div>
+        </div>
+      </a>
+    `;
+
+    const existing = document.getElementById(cardId);
+    if (existing) {
+      existing.outerHTML = html;
+    } else {
+      grid.insertAdjacentHTML("beforeend", html);
+    }
+  }
+
+  function fetchChannel(ch) {
+    return new Promise((resolve) => {
+      if (typeof io === "undefined") {
+        resolve();
+        return;
+      }
+
+      const tempSocket = io(window.location.origin, {
+        forceNew: true,
+        reconnection: false
+      });
+
+      let done = false;
+      const finish = (media) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        renderCard(ch, media);
+        try { tempSocket.disconnect(); } catch (e) {}
+        resolve();
+      };
+
+      const timeout = setTimeout(() => finish(null), 6000);
+
+      tempSocket.on("connect", () => {
+        tempSocket.emit("joinChannel", { name: ch.name });
+      });
+
+      tempSocket.on("changeMedia", (media) => {
+        finish(media);
+      });
+
+      tempSocket.on("errorMsg", () => finish(null));
+      tempSocket.on("connect_error", () => finish(null));
+    });
+  }
+
+  let isRunning = false;
+
+  async function runQueue() {
+    if (isRunning) return;
+    const grid = document.getElementById("multiplex-grid");
+    const status = document.getElementById("multiplex-status");
+    if (!grid) return;
+
+    isRunning = true;
+    let completed = 0;
+    const queue = [...CHANNELS];
+
+    if (status) status.textContent = `Loading 0 / ${CHANNELS.length}...`;
+
+    async function worker() {
+      while (queue.length > 0) {
+        const ch = queue.shift();
+        await fetchChannel(ch);
+        completed++;
+        if (status) status.textContent = `Loaded ${completed} / ${CHANNELS.length}`;
+        if (queue.length > 0) {
+          await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
+        }
+      }
+    }
+
+    const workers = [];
+    for (let i = 0; i < MAX_CONCURRENT; i++) {
+      workers.push(worker());
+    }
+
+    await Promise.all(workers);
+    if (status) status.textContent = `Showing ${CHANNELS.length} channels`;
+    isRunning = false;
+  }
+
+  function init() {
+    const btn = document.getElementById("multiplex-refresh");
+    if (btn) btn.addEventListener("click", runQueue);
+    runQueue();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
