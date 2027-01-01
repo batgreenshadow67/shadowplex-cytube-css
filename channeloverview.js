@@ -27,9 +27,21 @@
     { name: "bearplex", label: "Bearplex", emoji: "👽" }
   ];
 
-  // How many sockets to open at once (keep low to avoid CyTube rate limits)
-  const MAX_CONCURRENT = 2;
-  const DELAY_BETWEEN_MS = 350;
+  // Tuned for faster loading while staying safe from rate limits
+  const MAX_CONCURRENT = 5;
+  const DELAY_BETWEEN_MS = 50;
+  const TIMEOUT_MS = 4000;
+
+  // Cache socket server URLs so refreshes are faster
+  const serverCache = {};
+
+  function getCurrentChannelName() {
+    if (typeof CHANNEL !== "undefined" && CHANNEL && CHANNEL.name) {
+      return CHANNEL.name.toLowerCase();
+    }
+    const match = window.location.pathname.match(/^\/r\/([^\/]+)/i);
+    return match ? decodeURIComponent(match[1]).toLowerCase() : "";
+  }
 
   function getThumbnailInfo(media) {
     if (!media || !media.id) return { url: null, badge: "OFFLINE" };
@@ -37,7 +49,6 @@
     const id = media.id;
     const type = media.type;
 
-    // YouTube
     if (type === "yt") {
       return {
         url: `https://img.youtube.com/vi/${id}/mqdefault.jpg`,
@@ -45,7 +56,6 @@
       };
     }
 
-    // Internet Archive (extracts identifier from archive.org/download/IDENTIFIER/... or details/)
     if (id.includes("archive.org")) {
       const match = id.match(/archive\.org\/(?:download|details|embed)\/([^\/]+)/i);
       if (match && match[1]) {
@@ -57,7 +67,6 @@
       return { url: null, badge: "ARCHIVE" };
     }
 
-    // desu.si & 8chan.tv (direct streams — browsers block cross-origin frame capture)
     if (id.includes("desu.si")) {
       return { url: null, badge: "DESU.SI" };
     }
@@ -65,7 +74,6 @@
       return { url: null, badge: "8CHAN.TV" };
     }
 
-    // Vimeo / Dailymotion just in case
     if (type === "dm") {
       return { url: `https://www.dailymotion.com/thumbnail/video/${id}`, badge: "DM" };
     }
@@ -111,6 +119,20 @@
     }
   }
 
+  async function getServerUrl(channelName) {
+    if (serverCache[channelName]) return serverCache[channelName];
+
+    const res = await fetch(`/socketconfig/${encodeURIComponent(channelName)}.json`);
+    if (!res.ok) throw new Error(`HTTP ${res.status} on socketconfig`);
+    const config = await res.json();
+    const servers = config && config.servers ? config.servers : [];
+    const server = servers.find((s) => s.secure) || servers[0];
+    if (!server || !server.url) return null;
+
+    serverCache[channelName] = server.url;
+    return server.url;
+  }
+
   function fetchChannel(ch) {
     return new Promise((resolve) => {
       if (typeof io === "undefined") {
@@ -134,30 +156,19 @@
         resolve();
       };
 
-      const timeout = setTimeout(() => finish(null, "Timed out"), 8000);
+      const timeout = setTimeout(() => finish(null, "Timed out"), TIMEOUT_MS);
 
-      // 1. Ask CyTube which socket server hosts this channel
-      fetch(`/socketconfig/${encodeURIComponent(ch.name)}.json`)
-        .then((res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status} on socketconfig`);
-          return res.json();
-        })
-        .then((config) => {
-          const servers = config && config.servers ? config.servers : [];
-          // Prefer secure (https/wss) server
-          const server = servers.find((s) => s.secure) || servers[0];
-          if (!server || !server.url) {
+      getServerUrl(ch.name)
+        .then((serverUrl) => {
+          if (!serverUrl) {
             finish(null, "No socket server URL found in config");
             return;
           }
 
-          console.log(`[Multiplex] Connecting to ${ch.name} via ${server.url}`);
-
-          // 2. Connect to that specific server
-          tempSocket = io(server.url, {
+          tempSocket = io(serverUrl, {
             forceNew: true,
             reconnection: false,
-            transports: ["websocket", "polling"]
+            transports: ["websocket"] // skip polling handshake for faster connect
           });
 
           tempSocket.on("connect", () => {
@@ -165,7 +176,6 @@
           });
 
           tempSocket.on("changeMedia", (media) => {
-            console.log(`[Multiplex] Got media for ${ch.name}:`, media);
             finish(media);
           });
 
@@ -187,17 +197,20 @@
     if (!grid) return;
 
     isRunning = true;
-    let completed = 0;
-    const queue = [...CHANNELS];
 
-    if (status) status.textContent = `Loading 0 / ${CHANNELS.length}...`;
+    const currentCh = getCurrentChannelName();
+    const queue = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentCh);
+    const total = queue.length;
+    let completed = 0;
+
+    if (status) status.textContent = `Loading 0 / ${total}...`;
 
     async function worker() {
       while (queue.length > 0) {
         const ch = queue.shift();
         await fetchChannel(ch);
         completed++;
-        if (status) status.textContent = `Loaded ${completed} / ${CHANNELS.length}`;
+        if (status) status.textContent = `Loaded ${completed} / ${total}`;
         if (queue.length > 0) {
           await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
         }
@@ -210,7 +223,7 @@
     }
 
     await Promise.all(workers);
-    if (status) status.textContent = `Showing ${CHANNELS.length} channels`;
+    if (status) status.textContent = `Showing ${total} channels`;
     isRunning = false;
   }
 
