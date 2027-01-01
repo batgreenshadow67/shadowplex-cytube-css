@@ -43,6 +43,35 @@
     return match ? decodeURIComponent(match[1]).toLowerCase() : "";
   }
 
+  // Reads what is currently playing on the page you're already on (no extra socket!)
+  function getCurrentChannelMedia() {
+    // 1. Grab the title from the page DOM
+    const titleEl = document.getElementById("currenttitle");
+    const rawTitle = titleEl ? titleEl.textContent.trim() : "";
+    const title = rawTitle && rawTitle !== "Nothing Playing" ? rawTitle : "Nothing playing";
+
+    // 2. Grab media type & id from CyTube's global PLAYER object
+    if (typeof PLAYER !== "undefined" && PLAYER && PLAYER.mediaId) {
+      return {
+        type: PLAYER.mediaType || "",
+        id: PLAYER.mediaId,
+        title: title
+      };
+    }
+
+    // 3. Fallback: check the active item in the playlist DOM
+    const activeItem = document.querySelector("#queue .queue_active");
+    if (activeItem && activeItem.dataset) {
+      return {
+        type: activeItem.dataset.type || "",
+        id: activeItem.dataset.id || "",
+        title: title
+      };
+    }
+
+    return rawTitle ? { type: "", id: "", title: title } : null;
+  }
+
   function getThumbnailInfo(media) {
     if (!media || !media.id) return { url: null, badge: "OFFLINE" };
 
@@ -168,7 +197,7 @@
           tempSocket = io(serverUrl, {
             forceNew: true,
             reconnection: false,
-            transports: ["websocket"] // skip polling handshake for faster connect
+            transports: ["websocket"]
           });
 
           tempSocket.on("connect", () => {
@@ -198,12 +227,21 @@
 
     isRunning = true;
 
-    const currentCh = getCurrentChannelName();
-    const queue = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentCh);
-    const total = queue.length;
+    const currentChName = getCurrentChannelName();
+    const total = CHANNELS.length;
     let completed = 0;
 
-    if (status) status.textContent = `Loading 0 / ${total}...`;
+    // 1. Render the current channel directly from the page (no socket opened)
+    const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
+    if (currentCh) {
+      renderCard(currentCh, getCurrentChannelMedia());
+      completed++;
+    }
+
+    // 2. Fetch all other channels via the queue
+    const queue = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentChName);
+
+    if (status) status.textContent = `Loading ${completed} / ${total}...`;
 
     async function worker() {
       while (queue.length > 0) {
@@ -230,6 +268,16 @@
   function init() {
     const btn = document.getElementById("multiplex-refresh");
     if (btn) btn.addEventListener("click", runQueue);
+
+    // Keep the current channel's card updated live when the media changes
+    const currentChName = getCurrentChannelName();
+    const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
+    if (currentCh && typeof socket !== "undefined" && socket && socket.on) {
+      socket.on("changeMedia", (media) => {
+        renderCard(currentCh, media);
+      });
+    }
+
     runQueue();
   }
 
