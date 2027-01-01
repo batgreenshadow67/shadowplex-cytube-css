@@ -28,15 +28,15 @@
   ];
 
   const CHANNEL_TIMEOUT_MS = 7000;
-  const MAX_CONCURRENT = 1; // 1 at a time prevents Socket.io IP rate limits
-  const DELAY_BETWEEN_MS = 1500; // 1.5s gap between channels
+  const MAX_CONCURRENT = 1;
+  const DELAY_BETWEEN_MS = 1500;
   const RATE_LIMIT_BACKOFF_MS = 4000;
 
   const SERVER_CACHE_KEY = "cytube_multiplex_socketconfigs_v1";
-  const SERVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+  const SERVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
   const MEDIA_CACHE_KEY = "cytube_multiplex_media_v1";
-  const MEDIA_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+  const MEDIA_CACHE_TTL_MS = 3 * 60 * 1000;
 
   function loadCache(key, ttl) {
     try {
@@ -92,9 +92,46 @@
     return rawTitle ? { type: "", id: "", title: title } : null;
   }
 
+  // Fast 1-request scrape of the CyTube homepage to grab live titles immediately
+  async function scrapeHomepage() {
+    const results = {};
+    try {
+      const res = await fetch("/");
+      if (!res.ok) return results;
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+
+      const links = doc.querySelectorAll('a[href^="/r/"]');
+      links.forEach((a) => {
+        const href = a.getAttribute("href") || "";
+        const match = href.match(/^\/r\/([^\/?#]+)/i);
+        if (!match) return;
+        const chName = decodeURIComponent(match[1]).toLowerCase();
+
+        // CyTube homepage puts channels in table rows: [Name | Users | Now Playing]
+        const row = a.closest("tr");
+        if (!row) return;
+        const cells = row.querySelectorAll("td");
+        if (cells.length >= 3) {
+          const title = cells[2].textContent.trim();
+          if (title) {
+            results[chName] = { type: "", id: "", title: title, fromHomepage: true };
+          }
+        }
+      });
+    } catch (e) {
+      console.warn("[Multiplex] Homepage scrape failed:", e.message);
+    }
+    return results;
+  }
+
   function getThumbnailInfo(media) {
     if (!media || (!media.id && !media.title)) {
       return { url: null, badge: "OFFLINE" };
+    }
+
+    if (media.fromHomepage && !media.id) {
+      return { url: null, badge: "LIVE" };
     }
 
     const id = String(media.id || "").trim();
@@ -207,7 +244,6 @@
         try { tempSocket.disconnect(); } catch (e) {}
 
         if (retryable && attempt < 1) {
-          console.warn(`[Multiplex] ${ch.name}: ${reason} (retrying in ${RATE_LIMIT_BACKOFF_MS}ms...)`);
           setTimeout(() => {
             fetchChannelFresh(serverUrl, ch, attempt + 1).then(resolve);
           }, RATE_LIMIT_BACKOFF_MS);
@@ -278,7 +314,7 @@
     const total = CHANNELS.length;
     let completed = 0;
 
-    // 1. Render current channel immediately (no socket needed)
+    // 1. Render current channel immediately
     const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
     if (currentCh) {
       const currentMedia = getCurrentChannelMedia();
@@ -292,13 +328,23 @@
 
     const others = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentChName);
 
-    // 2. Render cached channels immediately if available and not forcing a refresh
+    // 2. Fast-pass: scrape the CyTube homepage for instant titles (1 request)
+    if (status) status.textContent = "Checking CyTube homepage...";
+    const homepageData = await scrapeHomepage();
+
     const toFetch = [];
     others.forEach((ch) => {
-      if (!forceRefresh && mediaCache[ch.name]) {
-        renderCard(ch, mediaCache[ch.name]);
+      const cached = !forceRefresh && mediaCache[ch.name];
+      const home = homepageData[ch.name.toLowerCase()];
+
+      if (cached) {
+        renderCard(ch, cached);
         completed++;
       } else {
+        if (home) {
+          // Immediately show the title from the homepage while we fetch the thumbnail later
+          renderCard(ch, home);
+        }
         toFetch.push(ch);
       }
     });
@@ -309,11 +355,10 @@
       return;
     }
 
-    if (status) status.textContent = `Loading ${completed} / ${total}...`;
+    if (status) status.textContent = `Upgrading thumbnails ${completed} / ${total}...`;
 
-    // 3. Fetch remaining channels 1 at a time with 1.5s spacing
+    // 3. Slowly fetch exact thumbnails/types via Socket.io in the background
     let i = 0;
-
     async function worker() {
       while (i < toFetch.length) {
         const ch = toFetch[i++];
@@ -326,13 +371,18 @@
         } catch (e) {
           console.warn(`[Multiplex] ${ch.name} socketconfig failed:`, e.message);
         }
-        renderCard(ch, media);
+
+        // Only overwrite if Socket.io returned real data (keep homepage title if it failed)
         if (media) {
+          renderCard(ch, media);
           mediaCache[ch.name] = media;
           saveCache(MEDIA_CACHE_KEY, mediaCache);
+        } else if (!homepageData[ch.name.toLowerCase()]) {
+          renderCard(ch, null);
         }
+
         completed++;
-        if (status) status.textContent = `Loading ${completed} / ${total}...`;
+        if (status) status.textContent = `Upgrading thumbnails ${completed} / ${total}...`;
         if (i < toFetch.length) {
           await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
         }
