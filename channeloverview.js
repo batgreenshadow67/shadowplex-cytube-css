@@ -31,6 +31,7 @@
   const MAX_CONCURRENT = 1;
   const DELAY_BETWEEN_MS = 1500;
   const RATE_LIMIT_BACKOFF_MS = 4000;
+  const AUTO_UPDATE_MS = 3 * 60 * 1000; // Check every 3 minutes
 
   const SERVER_CACHE_KEY = "cytube_multiplex_socketconfigs_v1";
   const SERVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -93,7 +94,6 @@
     return rawTitle ? { type: "", id: "", title: title } : null;
   }
 
-  // Fast 1-request scrape of the CyTube homepage to grab live titles immediately
   async function scrapeHomepage() {
     const results = {};
     try {
@@ -109,7 +109,6 @@
         if (!match) return;
         const chName = decodeURIComponent(match[1]).toLowerCase();
 
-        // CyTube homepage puts channels in table rows: [Name | Users | Now Playing]
         const row = a.closest("tr");
         if (!row) return;
         const cells = row.querySelectorAll("td");
@@ -129,6 +128,10 @@
   function getThumbnailInfo(media) {
     if (!media || (!media.id && !media.title)) {
       return { url: null, badge: "OFFLINE" };
+    }
+
+    if (media.loading) {
+      return { url: null, badge: "LOADING..." };
     }
 
     if (media.fromHomepage && !media.id) {
@@ -199,6 +202,17 @@
     } else {
       grid.insertAdjacentHTML("beforeend", html);
     }
+  }
+
+  // Pre-renders all cards in exact CHANNELS order so nothing jumps around
+  function ensureFixedOrder() {
+    const grid = document.getElementById("multiplex-grid");
+    if (!grid) return;
+    CHANNELS.forEach((ch) => {
+      if (!document.getElementById(`mp-card-${ch.name}`)) {
+        renderCard(ch, { title: "Loading...", loading: true });
+      }
+    });
   }
 
   async function getServerUrl(channelName, retryCount = 0) {
@@ -307,6 +321,9 @@
 
     isRunning = true;
 
+    // 0. Lock all 25 slots in their exact CHANNELS order first
+    ensureFixedOrder();
+
     const currentChName = getCurrentChannelName();
     const total = CHANNELS.length;
     let completed = 0;
@@ -334,7 +351,6 @@
       const cached = !forceRefresh && mediaCache[ch.name];
       const home = homepageData[ch.name.toLowerCase()];
 
-      // If the homepage title changed, the cached YouTube video is stale—re-fetch it
       const cacheIsStale =
         cached && home && home.title && cached.title &&
         cached.title.trim().toLowerCase() !== home.title.trim().toLowerCase();
@@ -373,7 +389,6 @@
           console.warn(`[Multiplex] ${ch.name} socketconfig failed:`, e.message);
         }
 
-        // Only overwrite if Socket.io returned real data (keep homepage title if it failed)
         if (media) {
           renderCard(ch, media);
           mediaCache[ch.name] = media;
@@ -414,7 +429,15 @@
       });
     }
 
+    // Initial load
     runQueue(false);
+
+    // Auto-update loop (skips if the tab is in the background)
+    setInterval(() => {
+      if (!document.hidden && !isRunning) {
+        runQueue(false);
+      }
+    }, AUTO_UPDATE_MS);
   }
 
   if (document.readyState === "loading") {
