@@ -1,31 +1,31 @@
 (function () {
   const CHANNELS = [
-      { name: "The-Kinoplex", label: "Robert's Kinoplex", emoji: "🍿" },
-      { name: "Kinoplex-After-Dark", label: "Kinoplex After Dark", emoji: "🚬" },
-      { name: "ParrotTV", label: "ParrotTV", emoji: "🦜" },
-      { name: "The-Rats-Kinoplex", label: "The Rat's Kinoplex", emoji: "🐀" },
-      { name: "DenOfKino", label: "Den of Kino", emoji: "🐴" },
-      { name: "late-late-night-kino", label: "Late-Late Night Kino", emoji: "💡" },
-      { name: "TheEigakan", label: "The Eigakan", emoji: "👺" },
-      { name: "BestMovieChannel", label: "Elm Street Kinoplex", emoji: "🍕" },
-      { name: "joostream", label: "The Kinoboy Lounge", emoji: "👮" },
-      { name: "read_turkeyhandle", label: "/gmad/ Chads Theater", emoji: "🐉" },
-      { name: "Taffers-Classic-Movies", label: "Taffer's Classic Movies", emoji: "🕵️" },
-      { name: "Essexplex", label: "The Essexplex", emoji: "🚢" },
-      { name: "starmanVHS", label: "Starman's VHS Cave", emoji: "📼" },
-      { name: "the-greens-shadowplex", label: "The Green's Shadowplex", emoji: "🍏" },
-      { name: "sakuranbo-shougakkou", label: "さくらんぼ小学校", emoji: "🎒" },
-      { name: "Eggplex", label: "The Eggplex", emoji: "🥚" },
-      { name: "DiggersDelving", label: "DiggersDelving", emoji: "🕳️" },
-      { name: "foidplex", label: "The Foidplex", emoji: "🚺" },
-      { name: "The-Brickhouse", label: "The Brickhouse", emoji: "🧱" },
-      { name: "Ridgit", label: "The Smileplex", emoji: "😁" },
-      { name: "thornsdrivein", label: "Thorn's Drive-In", emoji: "🚗" },
-      { name: "theplexwithnoname", label: "The Plex With No Name", emoji: "🏜️" },
-      { name: "Holyplex", label: "The Holyplex", emoji: "✝️" },
-      { name: "AusPlex", label: "The Ausplex", emoji: "🇦🇺" },
-      { name: "bearplex", label: "Bearplex", emoji: "👽" }
-    ];
+    { name: "The-Kinoplex", label: "Robert's Kinoplex", emoji: "🍿" },
+    { name: "Kinoplex-After-Dark", label: "Kinoplex After Dark", emoji: "🚬" },
+    { name: "ParrotTV", label: "ParrotTV", emoji: "🦜" },
+    { name: "The-Rats-Kinoplex", label: "The Rat's Kinoplex", emoji: "🐀" },
+    { name: "DenOfKino", label: "Den of Kino", emoji: "🐴" },
+    { name: "late-late-night-kino", label: "Late-Late Night Kino", emoji: "💡" },
+    { name: "TheEigakan", label: "The Eigakan", emoji: "👺" },
+    { name: "BestMovieChannel", label: "Elm Street Kinoplex", emoji: "🍕" },
+    { name: "joostream", label: "The Kinoboy Lounge", emoji: "👮" },
+    { name: "read_turkeyhandle", label: "/gmad/ Chads Theater", emoji: "🐉" },
+    { name: "Taffers-Classic-Movies", label: "Taffer's Classic Movies", emoji: "🕵️" },
+    { name: "Essexplex", label: "The Essexplex", emoji: "🚢" },
+    { name: "starmanVHS", label: "Starman's VHS Cave", emoji: "📼" },
+    { name: "the-greens-shadowplex", label: "The Green's Shadowplex", emoji: "🍏" },
+    { name: "sakuranbo-shougakkou", label: "さくらんぼ小学校", emoji: "🎒" },
+    { name: "Eggplex", label: "The Eggplex", emoji: "🥚" },
+    { name: "DiggersDelving", label: "DiggersDelving", emoji: "🕳️" },
+    { name: "foidplex", label: "The Foidplex", emoji: "🚺" },
+    { name: "The-Brickhouse", label: "The Brickhouse", emoji: "🧱" },
+    { name: "Ridgit", label: "The Smileplex", emoji: "😁" },
+    { name: "thornsdrivein", label: "Thorn's Drive-In", emoji: "🚗" },
+    { name: "theplexwithnoname", label: "The Plex With No Name", emoji: "🏜️" },
+    { name: "Holyplex", label: "The Holyplex", emoji: "✝️" },
+    { name: "AusPlex", label: "The Ausplex", emoji: "🇦🇺" },
+    { name: "bearplex", label: "Bearplex", emoji: "👽" }
+  ];
 
   const CHANNEL_TIMEOUT_MS = 7000;
   const MAX_CONCURRENT = 1;
@@ -36,9 +36,10 @@
   const SERVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
   const MEDIA_CACHE_KEY = "cytube_multiplex_media_v1";
-  const MEDIA_CACHE_TTL_MS = 3 * 60 * 1000;
+  const MEDIA_CACHE_TTL_MS = 30 * 1000; // 30 seconds (change to 0 to disable caching)
 
   function loadCache(key, ttl) {
+    if (ttl <= 0) return {};
     try {
       const raw = localStorage.getItem(key);
       if (!raw) return {};
@@ -263,11 +264,7 @@
       };
 
       const timer = setTimeout(() => {
-        if (playlist.length > 0 && playlist[0].media) {
-          finish(playlist[0].media, "timeout fallback to playlist[0]");
-        } else {
-          finish(null, "timed out with no changeMedia or playlist", true);
-        }
+        finish(null, "timed out with no changeMedia or setCurrent", true);
       }, CHANNEL_TIMEOUT_MS);
 
       tempSocket.on("connect", () => {
@@ -337,12 +334,16 @@
       const cached = !forceRefresh && mediaCache[ch.name];
       const home = homepageData[ch.name.toLowerCase()];
 
-      if (cached) {
+      // If the homepage title changed, the cached YouTube video is stale—re-fetch it
+      const cacheIsStale =
+        cached && home && home.title && cached.title &&
+        cached.title.trim().toLowerCase() !== home.title.trim().toLowerCase();
+
+      if (cached && !cacheIsStale) {
         renderCard(ch, cached);
         completed++;
       } else {
         if (home) {
-          // Immediately show the title from the homepage while we fetch the thumbnail later
           renderCard(ch, home);
         }
         toFetch.push(ch);
