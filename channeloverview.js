@@ -28,30 +28,36 @@
   ];
 
   const CHANNEL_TIMEOUT_MS = 7000;
-  const MAX_CONCURRENT = 2;
-  const DELAY_BETWEEN_MS = 350;
-  const CACHE_KEY = "cytube_multiplex_socketconfigs_v1";
-  const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+  const MAX_CONCURRENT = 1; // 1 at a time prevents Socket.io IP rate limits
+  const DELAY_BETWEEN_MS = 1500; // 1.5s gap between channels
+  const RATE_LIMIT_BACKOFF_MS = 4000;
 
-  function loadServerCache() {
+  const SERVER_CACHE_KEY = "cytube_multiplex_socketconfigs_v1";
+  const SERVER_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+  const MEDIA_CACHE_KEY = "cytube_multiplex_media_v1";
+  const MEDIA_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+
+  function loadCache(key, ttl) {
     try {
-      const raw = localStorage.getItem(CACHE_KEY);
+      const raw = localStorage.getItem(key);
       if (!raw) return {};
       const parsed = JSON.parse(raw);
-      if (Date.now() - (parsed.ts || 0) > CACHE_TTL_MS) return {};
+      if (Date.now() - (parsed.ts || 0) > ttl) return {};
       return parsed.data || {};
     } catch (e) {
       return {};
     }
   }
 
-  function saveServerCache(data) {
+  function saveCache(key, data) {
     try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+      localStorage.setItem(key, JSON.stringify({ ts: Date.now(), data }));
     } catch (e) {}
   }
 
-  const serverCache = loadServerCache();
+  const serverCache = loadCache(SERVER_CACHE_KEY, SERVER_CACHE_TTL_MS);
+  const mediaCache = loadCache(MEDIA_CACHE_KEY, MEDIA_CACHE_TTL_MS);
 
   function getCurrentChannelName() {
     if (typeof CHANNEL !== "undefined" && CHANNEL && CHANNEL.name) {
@@ -162,8 +168,7 @@
 
     const res = await fetch(`/socketconfig/${encodeURIComponent(channelName)}.json`);
     if ((res.status === 429 || res.status === 503) && retryCount < 2) {
-      const waitMs = 1500 * (retryCount + 1);
-      await new Promise((r) => setTimeout(r, waitMs));
+      await new Promise((r) => setTimeout(r, 1500 * (retryCount + 1)));
       return getServerUrl(channelName, retryCount + 1);
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -174,11 +179,11 @@
     if (!server || !server.url) return null;
 
     serverCache[channelName] = server.url;
-    saveServerCache(serverCache);
+    saveCache(SERVER_CACHE_KEY, serverCache);
     return server.url;
   }
 
-  function fetchChannelFresh(serverUrl, ch) {
+  function fetchChannelFresh(serverUrl, ch, attempt = 0) {
     return new Promise((resolve) => {
       if (typeof io === "undefined") {
         resolve(null);
@@ -195,12 +200,21 @@
       let playlist = [];
       let currentUid = null;
 
-      const finish = (media, reason) => {
+      const finish = (media, reason, retryable = false) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        if (reason) console.warn(`[Multiplex] ${ch.name}:`, reason);
         try { tempSocket.disconnect(); } catch (e) {}
+
+        if (retryable && attempt < 1) {
+          console.warn(`[Multiplex] ${ch.name}: ${reason} (retrying in ${RATE_LIMIT_BACKOFF_MS}ms...)`);
+          setTimeout(() => {
+            fetchChannelFresh(serverUrl, ch, attempt + 1).then(resolve);
+          }, RATE_LIMIT_BACKOFF_MS);
+          return;
+        }
+
+        if (reason) console.warn(`[Multiplex] ${ch.name}:`, reason);
         resolve(media);
       };
 
@@ -216,7 +230,7 @@
         if (playlist.length > 0 && playlist[0].media) {
           finish(playlist[0].media, "timeout fallback to playlist[0]");
         } else {
-          finish(null, "timed out with no changeMedia or playlist");
+          finish(null, "timed out with no changeMedia or playlist", true);
         }
       }, CHANNEL_TIMEOUT_MS);
 
@@ -243,13 +257,16 @@
       });
 
       tempSocket.on("errorMsg", (err) => finish(null, `errorMsg: ${JSON.stringify(err)}`));
-      tempSocket.on("connect_error", (err) => finish(null, `connect_error: ${err.message}`));
+      tempSocket.on("connect_error", (err) => {
+        const isRateLimit = err && /rate limit/i.test(err.message || "");
+        finish(null, `connect_error: ${err.message}`, isRateLimit);
+      });
     });
   }
 
   let isRunning = false;
 
-  async function runQueue() {
+  async function runQueue(forceRefresh = false) {
     if (isRunning) return;
     const grid = document.getElementById("multiplex-grid");
     const status = document.getElementById("multiplex-status");
@@ -261,22 +278,45 @@
     const total = CHANNELS.length;
     let completed = 0;
 
-    // 1. Render current channel immediately (no socket or fetch needed)
+    // 1. Render current channel immediately (no socket needed)
     const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
     if (currentCh) {
-      renderCard(currentCh, getCurrentChannelMedia());
+      const currentMedia = getCurrentChannelMedia();
+      renderCard(currentCh, currentMedia);
+      if (currentMedia) {
+        mediaCache[currentCh.name] = currentMedia;
+        saveCache(MEDIA_CACHE_KEY, mediaCache);
+      }
       completed++;
     }
 
     const others = CHANNELS.filter((ch) => ch.name.toLowerCase() !== currentChName);
+
+    // 2. Render cached channels immediately if available and not forcing a refresh
+    const toFetch = [];
+    others.forEach((ch) => {
+      if (!forceRefresh && mediaCache[ch.name]) {
+        renderCard(ch, mediaCache[ch.name]);
+        completed++;
+      } else {
+        toFetch.push(ch);
+      }
+    });
+
+    if (toFetch.length === 0) {
+      if (status) status.textContent = `Showing ${total} channels (cached)`;
+      isRunning = false;
+      return;
+    }
+
     if (status) status.textContent = `Loading ${completed} / ${total}...`;
 
-    // 2. Fetch socketconfig AND connect sequentially per worker (no more 429 burst!)
+    // 3. Fetch remaining channels 1 at a time with 1.5s spacing
     let i = 0;
 
     async function worker() {
-      while (i < others.length) {
-        const ch = others[i++];
+      while (i < toFetch.length) {
+        const ch = toFetch[i++];
         let media = null;
         try {
           const url = await getServerUrl(ch.name);
@@ -287,9 +327,13 @@
           console.warn(`[Multiplex] ${ch.name} socketconfig failed:`, e.message);
         }
         renderCard(ch, media);
+        if (media) {
+          mediaCache[ch.name] = media;
+          saveCache(MEDIA_CACHE_KEY, mediaCache);
+        }
         completed++;
         if (status) status.textContent = `Loading ${completed} / ${total}...`;
-        if (i < others.length) {
+        if (i < toFetch.length) {
           await new Promise((r) => setTimeout(r, DELAY_BETWEEN_MS));
         }
       }
@@ -307,17 +351,19 @@
 
   function init() {
     const btn = document.getElementById("multiplex-refresh");
-    if (btn) btn.addEventListener("click", runQueue);
+    if (btn) btn.addEventListener("click", () => runQueue(true));
 
     const currentChName = getCurrentChannelName();
     const currentCh = CHANNELS.find((ch) => ch.name.toLowerCase() === currentChName);
     if (currentCh && typeof socket !== "undefined" && socket && socket.on) {
       socket.on("changeMedia", (media) => {
         renderCard(currentCh, media);
+        mediaCache[currentCh.name] = media;
+        saveCache(MEDIA_CACHE_KEY, mediaCache);
       });
     }
 
-    runQueue();
+    runQueue(false);
   }
 
   if (document.readyState === "loading") {
