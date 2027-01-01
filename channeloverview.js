@@ -114,37 +114,67 @@
   function fetchChannel(ch) {
     return new Promise((resolve) => {
       if (typeof io === "undefined") {
+        console.error("[Multiplex] Socket.io (io) is not loaded on this page.");
         resolve();
         return;
       }
 
-      const tempSocket = io(window.location.origin, {
-        forceNew: true,
-        reconnection: false
-      });
-
       let done = false;
-      const finish = (media) => {
+      let tempSocket = null;
+
+      const finish = (media, reason) => {
         if (done) return;
         done = true;
         clearTimeout(timeout);
+        if (reason) console.warn(`[Multiplex] ${ch.name}:`, reason);
         renderCard(ch, media);
-        try { tempSocket.disconnect(); } catch (e) {}
+        if (tempSocket) {
+          try { tempSocket.disconnect(); } catch (e) {}
+        }
         resolve();
       };
 
-      const timeout = setTimeout(() => finish(null), 6000);
+      const timeout = setTimeout(() => finish(null, "Timed out"), 8000);
 
-      tempSocket.on("connect", () => {
-        tempSocket.emit("joinChannel", { name: ch.name });
-      });
+      // 1. Ask CyTube which socket server hosts this channel
+      fetch(`/socketconfig/${encodeURIComponent(ch.name)}.json`)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status} on socketconfig`);
+          return res.json();
+        })
+        .then((config) => {
+          const servers = config && config.servers ? config.servers : [];
+          // Prefer secure (https/wss) server
+          const server = servers.find((s) => s.secure) || servers[0];
+          if (!server || !server.url) {
+            finish(null, "No socket server URL found in config");
+            return;
+          }
 
-      tempSocket.on("changeMedia", (media) => {
-        finish(media);
-      });
+          console.log(`[Multiplex] Connecting to ${ch.name} via ${server.url}`);
 
-      tempSocket.on("errorMsg", () => finish(null));
-      tempSocket.on("connect_error", () => finish(null));
+          // 2. Connect to that specific server
+          tempSocket = io(server.url, {
+            forceNew: true,
+            reconnection: false,
+            transports: ["websocket", "polling"]
+          });
+
+          tempSocket.on("connect", () => {
+            tempSocket.emit("joinChannel", { name: ch.name });
+          });
+
+          tempSocket.on("changeMedia", (media) => {
+            console.log(`[Multiplex] Got media for ${ch.name}:`, media);
+            finish(media);
+          });
+
+          tempSocket.on("errorMsg", (err) => finish(null, `errorMsg: ${JSON.stringify(err)}`));
+          tempSocket.on("connect_error", (err) => finish(null, `connect_error: ${err.message}`));
+        })
+        .catch((err) => {
+          finish(null, `socketconfig failed: ${err.message}`);
+        });
     });
   }
 
